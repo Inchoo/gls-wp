@@ -3,7 +3,7 @@ Contributors: goran87
 Tags: gls, shipping, woocommerce shipping
 Requires at least: 5.9
 Tested up to: 6.9
-Stable tag: 1.5.8
+Stable tag: 1.5.9
 License: GPLv2
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
@@ -80,6 +80,11 @@ To install and configure this plugin:
 == Screenshots ==
 
 == Changelog ==
+
+= 1.5.9 =
+* Fix: "Bulk Print GLS Labels" now prints labels for the valid orders when one of the selected orders has invalid data. Previously, for some errors (e.g. a postcode longer than 10 characters) GLS rejected the whole batch and no labels were printed.
+* Fix: Orders with more than one GLS error are counted once, so the printed and failed counts are correct.
+* Improvement: The bulk print notice now lists each failed order with a link and the reason returned by GLS, and a notice is shown when no labels could be generated.
 
 = 1.5.8 =
 * Improvement: The parcel locker / parcel shop map now opens even when the theme or site setup does not output the map element on the checkout page.
