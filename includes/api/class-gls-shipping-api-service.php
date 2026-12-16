@@ -146,6 +146,7 @@ class GLS_Shipping_API_Service
 		}
 
 		$failed_orders = [];
+		$general_error = null;
 
 		if (!empty($body['PrintLabelsErrorList'])) {
 			foreach ($body['PrintLabelsErrorList'] as $error) {
@@ -155,7 +156,14 @@ class GLS_Shipping_API_Service
 				// If ClientReferenceList is empty, this is likely a general error (like authentication)
 				if (empty($error['ClientReferenceList'])) {
 					$this->log_error($error_message, $post_fields, $error_code);
-					throw new Exception(esc_html($error_message));
+					if (!$is_multi) {
+						throw new Exception(esc_html($error_message));
+					}
+					// In bulk mode, don't discard labels GLS did generate for the other orders
+					if ($general_error === null) {
+						$general_error = $error_message;
+					}
+					continue;
 				}
 				
 				// Process order-specific errors
@@ -171,6 +179,9 @@ class GLS_Shipping_API_Service
 			}
 			if (!$is_multi && count($failed_orders) > 0) {
 				throw new Exception(esc_html($failed_orders[0]['error_message']));
+			}
+			if ($general_error !== null && empty($body['Labels'])) {
+				throw new Exception(esc_html($general_error));
 			}
 		}
 

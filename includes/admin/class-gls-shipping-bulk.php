@@ -124,15 +124,37 @@ class GLS_Shipping_Bulk
 
                 $body = $result['body'];
                 $failed_orders = $result['failed_orders'];
-                
+
+                // For some errors (e.g. ZipCode longer than 10 characters) GLS rejects the whole
+                // batch and returns no labels at all. Resend once without the failed orders so
+                // the valid ones still get printed.
+                $retry_order_ids = array_diff(array_map('intval', $order_ids), array_map('intval', array_column($failed_orders, 'order_id')));
+                if (empty($body['Labels']) && !empty($failed_orders) && !empty($retry_order_ids)) {
+                    $prepare_data = new GLS_Shipping_API_Data(array_values($retry_order_ids));
+                    $result = $api->send_order($prepare_data->generate_post_fields_multi(), $is_multi);
+                    $body = $result['body'];
+                    $failed_orders = array_merge($failed_orders, $result['failed_orders']);
+                }
+
+                // GLS can return several errors for the same order (e.g. invalid zip and city),
+                // so count failures per order, keeping the first reason for each.
+                $failed_reasons = array();
+                foreach ($failed_orders as $failed_order) {
+                    if (!isset($failed_reasons[$failed_order['order_id']])) {
+                        $failed_reasons[$failed_order['order_id']] = $failed_order['error_message'];
+                    }
+                }
+                $failed_order_ids = array_keys($failed_reasons);
+                $this->store_failed_reasons($failed_reasons);
+
                 // Check if all orders failed - don't attempt PDF creation if no successful labels
-                if (count($failed_orders) >= count($order_ids)) {
+                if (empty($body['Labels']) || count($failed_order_ids) >= count($order_ids)) {
                     $redirect = add_query_arg(
                         array(
                             'bulk_action' => 'print_gls_labels',
                             'gls_labels_printed' => 0,
-                            'gls_labels_failed' => count($failed_orders),
-                            'failed_orders' => implode(',', array_column($failed_orders, 'order_id')),
+                            'gls_labels_failed' => count($failed_order_ids),
+                            'failed_orders' => implode(',', $failed_order_ids),
                         ),
                         $redirect
                     );
@@ -199,10 +221,10 @@ class GLS_Shipping_Bulk
                     $redirect = add_query_arg(
                         array(
                             'bulk_action' => 'print_gls_labels',
-                            'gls_labels_printed' => count($order_ids) - count($failed_orders),
-                            'gls_labels_failed' => count($failed_orders),
+                            'gls_labels_printed' => count($order_ids) - count($failed_order_ids),
+                            'gls_labels_failed' => count($failed_order_ids),
                             'gls_pdf_url' => urlencode($pdf_url),
-                            'failed_orders' => implode(',', array_column($failed_orders, 'order_id')),
+                            'failed_orders' => implode(',', $failed_order_ids),
                         ),
                         $redirect
                     );
@@ -258,6 +280,55 @@ class GLS_Shipping_Bulk
         return $reference_map;
     }
 
+    /**
+     * Keep the GLS error reason per failed order for the notice shown after redirect.
+     *
+     * @param array $failed_reasons Map of order ID => error message.
+     */
+    private function store_failed_reasons($failed_reasons)
+    {
+        $key = 'gls_bulk_print_errors_' . get_current_user_id();
+        if (empty($failed_reasons)) {
+            delete_transient($key);
+            return;
+        }
+        set_transient($key, $failed_reasons, 10 * MINUTE_IN_SECONDS);
+    }
+
+    /**
+     * Build "Order #ID: reason" lines for failed orders, using the stored GLS errors.
+     *
+     * @param array $failed_orders Sanitized failed order IDs.
+     * @return string HTML list of failed orders, or empty string.
+     */
+    private function get_failed_orders_details($failed_orders)
+    {
+        if (empty($failed_orders)) {
+            return '';
+        }
+
+        $key = 'gls_bulk_print_errors_' . get_current_user_id();
+        $reasons = get_transient($key);
+        delete_transient($key);
+        $reasons = is_array($reasons) ? $reasons : array();
+
+        $lines = array();
+        foreach ($failed_orders as $order_id) {
+            $order = wc_get_order($order_id);
+            $label = $order ? '#' . $order->get_order_number() : '#' . $order_id;
+            $edit_url = $order ? $order->get_edit_order_url() : '';
+            $line = $edit_url
+                ? sprintf('<a href="%s">%s</a>', esc_url($edit_url), esc_html($label))
+                : esc_html($label);
+            if (!empty($reasons[$order_id])) {
+                $line .= ': ' . esc_html(html_entity_decode($reasons[$order_id], ENT_QUOTES));
+            }
+            $lines[] = $line;
+        }
+
+        return '<br>' . implode('<br>', $lines);
+    }
+
     public function bulk_create_print_labels($body)
     {
         require_once(ABSPATH . 'wp-admin/includes/file.php');
@@ -299,19 +370,7 @@ class GLS_Shipping_Bulk
             if ('generate_gls_labels' === $bulk_action) {
                 $generated = isset($_REQUEST['gls_labels_generated']) ? intval($_REQUEST['gls_labels_generated']) : 0;
                 $failed = isset($_REQUEST['gls_labels_failed']) ? intval($_REQUEST['gls_labels_failed']) : 0;
-                
-                // Sanitize failed_orders - only allow integers (order IDs)
-                $failed_orders = array();
-                if (isset($_REQUEST['failed_orders']) && !empty($_REQUEST['failed_orders'])) {
-                    $raw_failed_orders = sanitize_text_field(wp_unslash($_REQUEST['failed_orders']));
-                    $failed_orders_array = explode(',', $raw_failed_orders);
-                    foreach ($failed_orders_array as $order_id) {
-                        $sanitized_id = absint(trim($order_id));
-                        if ($sanitized_id > 0) {
-                            $failed_orders[] = $sanitized_id;
-                        }
-                    }
-                }
+                $failed_orders = $this->get_failed_order_ids_from_request();
 
                 // Prepare success message
                 $message = sprintf(
@@ -356,20 +415,8 @@ class GLS_Shipping_Bulk
                     $printed = intval($_REQUEST['gls_labels_printed']);
                     $failed = isset($_REQUEST['gls_labels_failed']) ? intval($_REQUEST['gls_labels_failed']) : 0;
                     $pdf_url = esc_url_raw(urldecode(sanitize_text_field(wp_unslash($_REQUEST['gls_pdf_url']))));
-                    
-                    // Sanitize failed_orders - only allow integers (order IDs)
-                    $failed_orders = array();
-                    if (isset($_REQUEST['failed_orders']) && !empty($_REQUEST['failed_orders'])) {
-                        $raw_failed_orders = sanitize_text_field(wp_unslash($_REQUEST['failed_orders']));
-                        $failed_orders_array = explode(',', $raw_failed_orders);
-                        foreach ($failed_orders_array as $order_id) {
-                            $sanitized_id = absint(trim($order_id));
-                            if ($sanitized_id > 0) {
-                                $failed_orders[] = $sanitized_id;
-                            }
-                        }
-                    }
-                    
+                    $failed_orders = $this->get_failed_order_ids_from_request();
+
                     // Prepare success message
                     $message = sprintf(
                         /* translators: %s: number of orders processed */
@@ -394,13 +441,7 @@ class GLS_Shipping_Bulk
                             ),
                             number_format_i18n($failed)
                         );
-                        if (!empty($failed_orders)) {
-                            $message .= sprintf(
-                                /* translators: %s: comma-separated list of order IDs that failed */
-                                __('Failed order IDs: %s', 'gls-shipping-for-woocommerce'),
-                                esc_html(implode(', ', $failed_orders))
-                            );
-                        }
+                        $message .= $this->get_failed_orders_details($failed_orders);
                     }
 
                     $message .= sprintf(
@@ -412,6 +453,16 @@ class GLS_Shipping_Bulk
                     // Display the notice with proper escaping
                     printf(
                         '<div id="message" class="updated notice is-dismissible"><p>%s</p></div>',
+                        wp_kses_post($message)
+                    );
+                } elseif (isset($_REQUEST['gls_labels_printed'])) {
+                    // No labels were generated for any of the selected orders
+                    $failed_orders = $this->get_failed_order_ids_from_request();
+                    $message = __('No GLS labels were generated for the selected orders.', 'gls-shipping-for-woocommerce');
+                    $message .= $this->get_failed_orders_details($failed_orders);
+
+                    printf(
+                        '<div id="message" class="error notice is-dismissible"><p>%s</p></div>',
                         wp_kses_post($message)
                     );
                 } elseif (isset($_REQUEST['gls_labels_printed_error'])) {
@@ -435,6 +486,26 @@ class GLS_Shipping_Bulk
                 }
             }
         }
+    }
+
+    /**
+     * Read the failed order IDs passed in the redirect URL - only allow integers (order IDs).
+     *
+     * @return array Sanitized order IDs.
+     */
+    private function get_failed_order_ids_from_request()
+    {
+        $failed_orders = array();
+        if (!empty($_REQUEST['failed_orders'])) {
+            $raw_failed_orders = sanitize_text_field(wp_unslash($_REQUEST['failed_orders']));
+            foreach (explode(',', $raw_failed_orders) as $order_id) {
+                $sanitized_id = absint(trim($order_id));
+                if ($sanitized_id > 0) {
+                    $failed_orders[] = $sanitized_id;
+                }
+            }
+        }
+        return $failed_orders;
     }
     // phpcs:enable WordPress.Security.NonceVerification.Recommended
 
